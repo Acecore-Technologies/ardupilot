@@ -10,6 +10,7 @@
 
 #include <AP_HAL/utility/RingBuffer.h>
 #include "AP_Logger_Backend.h"
+#include "AP_Logger_Crypt.h"
 
 #if HAL_LOGGING_FILESYSTEM_ENABLED
 
@@ -158,6 +159,15 @@ private:
     const char *last_io_operation = "";
 
     bool start_new_log_pending;
+
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+    // log encryption, see AP_Logger_Crypt.h
+    AP_Logger_Crypt _crypt;
+    // last encryption problem, reported to the GCS from periodic_1Hz()
+    const char *_crypt_err;
+    int _crypt_err_code;
+    uint8_t _crypt_err_counter;
+#endif
 };
 
 #endif // HAL_LOGGING_FILESYSTEM_ENABLED

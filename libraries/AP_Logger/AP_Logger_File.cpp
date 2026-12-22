@@ -36,6 +36,10 @@
 
 extern const AP_HAL::HAL& hal;
 
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED && APM_BUILD_TYPE(APM_BUILD_Replay)
+#error "Log encryption is not supported in Replay builds"
+#endif
+
 #define LOGGER_PAGE_SIZE 1024UL
 
 #define MB_to_B 1000000
@@ -73,6 +77,20 @@ void AP_Logger_File::ensure_log_directory_exists()
 
 void AP_Logger_File::Init()
 {
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+    // allocate the (small) encryption buffers before the ring buffer,
+    // which grabs as much memory as it can get. Without them we never
+    // initialise, so no plain-text logs can be written
+    if (!_crypt.init(_writebuf_chunk)) {
+        DEV_PRINTF("Out of memory for log encryption\n");
+        _crypt_err = "no memory for buffers";
+        _crypt_err_code = _writebuf_chunk;
+        return;
+    }
+    DEV_PRINTF("AP_Logger_File: log encryption enabled (%s)\n",
+               _crypt.using_hardware() ? "CRYP" : "software");
+#endif
+
     // determine and limit file backend buffersize
     uint32_t bufsize = _front._params.file_bufsize;
     bufsize *= 1024;
@@ -140,6 +158,13 @@ bool AP_Logger_File::log_exists(const uint16_t lognum) const
 void AP_Logger_File::periodic_1Hz()
 {
     AP_Logger_Backend::periodic_1Hz();
+
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+    // report encryption problems every 10s so they show up in the GCS
+    if (_crypt_err != nullptr && (_crypt_err_counter++ % 10) == 0) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "LogEnc: %s (%d)", _crypt_err, _crypt_err_code);
+    }
+#endif
 
     if (_initialised &&
         _write_fd == -1 && _read_fd == -1 &&
@@ -718,6 +743,9 @@ void AP_Logger_File::stop_logging(void)
         _write_fd = -1;
         AP::FS().close(fd);
     }
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+    _crypt.wipe();
+#endif
     if (have_sem) {
         write_fd_semaphore.give();
     }
@@ -803,6 +831,21 @@ void AP_Logger_File::start_new_log(void)
     if (log_num > _front.get_max_num_logs()) {
         log_num = 1;
     }
+
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+    // create the session key before taking the semaphore: X25519 takes
+    // a few ms and stop_logging() only waits 1ms for the semaphore when
+    // armed. _open_error_ms is already set, so a failure here means no
+    // log and a retry after LOGGER_FILE_REOPEN_MS
+    AP_Logger_Crypt::Header crypt_hdr;
+    if (!_crypt.start_log(crypt_hdr)) {
+        DEV_PRINTF("Log encryption key setup failed\n");
+        _crypt_err = "key setup failed";
+        _crypt_err_code = _crypt.last_error();
+        return;
+    }
+#endif
+
     if (!write_fd_semaphore.take(1)) {
         return;
     }
@@ -842,9 +885,26 @@ void AP_Logger_File::start_new_log(void)
         }
         return;
     }
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+    // the plain-text header must be in the file before any log data
+    if (AP::FS().write(_write_fd, &crypt_hdr, sizeof(crypt_hdr)) != (ssize_t)sizeof(crypt_hdr)) {
+        AP::FS().close(_write_fd);
+        _write_fd = -1;
+        _crypt.wipe();
+        write_fd_semaphore.give();
+        DEV_PRINTF("Log encryption header write failed\n");
+        _crypt_err = "header write failed";
+        _crypt_err_code = errno;
+        return;
+    }
+#endif
     _last_write_ms = AP_HAL::millis();
     _open_error_ms = 0;
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+    _write_offset = sizeof(crypt_hdr);
+#else
     _write_offset = 0;
+#endif
     _writebuf.clear();
     write_fd_semaphore.give();
 
@@ -852,7 +912,17 @@ void AP_Logger_File::start_new_log(void)
     last_log_is_marked_discard = _front._params.log_disarmed == AP_Logger::LogDisarmed::LOG_WHILE_DISARMED_DISCARD;
     if (!write_lastlog_file(log_num)) {
         _open_error_ms = AP_HAL::millis();
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+        _crypt_err = "LASTLOG.TXT write failed";
+        _crypt_err_code = errno;
+        return;
+#endif
     }
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+    _crypt_err = nullptr;
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "LogEnc: log %u encrypted (%s)",
+                  unsigned(log_num), _crypt.using_hardware() ? "CRYP" : "software");
+#endif
 }
 
 /*
@@ -978,6 +1048,28 @@ void AP_Logger_File::io_timer(void)
         }
     }
 #endif
+
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+    // encrypt before taking the semaphore. The keystream only depends
+    // on the file offset, so a shorter or failed write below is
+    // harmless: the next call encrypts again from the plain-text
+    // ring buffer at the new offset
+    last_io_operation = "encrypt";
+    const uint8_t *src = _crypt.encrypt(head, nbytes, _write_offset - AP_Logger_Crypt::HDR_LEN);
+    last_io_operation = "";
+    if (src == nullptr) {
+        // never write plain text: stop and retry with a new log later
+        DEV_PRINTF("Log encryption failed\n");
+        stop_logging();
+        _open_error_ms = AP_HAL::millis();
+        _crypt_err = _crypt.using_hardware() ? "CRYP encrypt failed" : "encrypt failed";
+        _crypt_err_code = _crypt.last_error();
+        return;
+    }
+#else
+    const uint8_t *src = head;
+#endif
+
     last_io_operation = "write";
     if (!write_fd_semaphore.take(1)) {
         return;
@@ -992,7 +1084,7 @@ void AP_Logger_File::io_timer(void)
         nbytes = bytes_until_fsync; // write exactly enough to sync
     }
 
-    ssize_t nwritten = AP::FS().write(_write_fd, head, nbytes);
+    ssize_t nwritten = AP::FS().write(_write_fd, src, nbytes);
     last_io_operation = "";
     if (nwritten <= 0) {
         if (errno == ENOSPC) {
