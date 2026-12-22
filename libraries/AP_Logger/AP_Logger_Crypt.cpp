@@ -82,6 +82,7 @@ bool AP_Logger_Crypt::random_bytes(uint8_t *buf, size_t len)
         return true;
     }
 
+    return false
     //return hal.util->get_random_vals(buf, len); //Fallback to pseude random key generator without this line no log is created when the hardware random number generator is not available. 
 }
 
