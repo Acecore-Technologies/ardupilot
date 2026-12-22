@@ -160,7 +160,7 @@ void AP_Logger_File::periodic_1Hz()
     AP_Logger_Backend::periodic_1Hz();
 
 #if AP_LOGGER_FILE_ENCRYPTION_ENABLED
-    // report encryption problems every 10s so they show up in the GCS
+    // report encryption problems every 10s so they show up in the GCS, for debugging use
     if (_crypt_err != nullptr && (_crypt_err_counter++ % 10) == 0) {
         GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "LogEnc: %s (%d)", _crypt_err, _crypt_err_code);
     }
@@ -918,7 +918,7 @@ void AP_Logger_File::start_new_log(void)
         return;
 #endif
     }
-#if AP_LOGGER_FILE_ENCRYPTION_ENABLED
+#if AP_LOGGER_FILE_ENCRYPTION_ENABLED //Used as debug message
     _crypt_err = nullptr;
     GCS_SEND_TEXT(MAV_SEVERITY_INFO, "LogEnc: log %u encrypted (%s)",
                   unsigned(log_num), _crypt.using_hardware() ? "CRYP" : "software");

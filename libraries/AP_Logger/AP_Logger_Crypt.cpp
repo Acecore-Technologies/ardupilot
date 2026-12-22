@@ -9,12 +9,12 @@
 #include <string.h>
 #include <stdlib.h>
 #include <AP_HAL/AP_HAL.h>
-#include <AP_CheckFirmware/monocypher.h>
-#include "AP_Logger_Crypt_pubkey.h"
+#include <AP_CheckFirmware/monocypher.h> //Crypto library already in Ardupilot. Used for X25519, BLAKE2b and crypto_wipe function
+#include "AP_Logger_Crypt_pubkey.h" //Stores public key
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_CHIBIOS
 #include <hal.h>
-#if defined(HAL_USE_CRY) && (HAL_USE_CRY == TRUE) && defined(STM32_CRY_USE_CRYP1) && (STM32_CRY_USE_CRYP1 == TRUE)
+#if defined(HAL_USE_CRY) && (HAL_USE_CRY == TRUE) && defined(STM32_CRY_USE_CRYP1) && (STM32_CRY_USE_CRYP1 == TRUE) //Checks if CRYP-driver is enabled in hwdef
 #define AP_LOGGER_CRYPT_HW 1
 #endif
 #endif
@@ -25,12 +25,12 @@
 
 extern const AP_HAL::HAL& hal;
 
-static_assert(sizeof(LOG_ENCRYPTION_PUBKEY) == 32, "LOG_ENCRYPTION_PUBKEY must be 32 bytes");
+static_assert(sizeof(LOG_ENCRYPTION_PUBKEY) == 32, "LOG_ENCRYPTION_PUBKEY must be 32 bytes"); //Checks if key is 32 bytes. Otherwise Firmware won't build. 
 
 /*
   allocate buffers and start the CRYP driver if available
  */
-bool AP_Logger_Crypt::init(uint32_t max_chunk)
+bool AP_Logger_Crypt::init(uint32_t max_chunk) //Creating work buffer to write to and from FIFO of the CRYP
 {
     // a whole number of AES blocks plus room for a misaligned start,
     // rounded to 32 byte cache lines for the DMA case
@@ -44,7 +44,7 @@ bool AP_Logger_Crypt::init(uint32_t max_chunk)
         return false;
     }
 
-#if AP_LOGGER_CRYPT_HW
+#if AP_LOGGER_CRYPT_HW //Starting CRYP driver.
     static const CRYConfig cry_cfg {};
     if (cryStart(&CRYD1, &cry_cfg) == HAL_RET_SUCCESS) {
         _hw_started = true;
@@ -63,10 +63,10 @@ uint8_t *AP_Logger_Crypt::alloc_buffer(uint32_t size)
     uint8_t *ret = nullptr;
 #if AP_LOGGER_CRYPT_HW
 #if STM32_CRY_CRYP_SIZE_THRESHOLD != 0
-    return (uint8_t *)hal.util->malloc_type(size, AP_HAL::Util::MEM_DMA_SAFE);
+    return (uint8_t *)hal.util->malloc_type(size, AP_HAL::Util::MEM_DMA_SAFE); //Currently not used, incase DMA is used
 #endif
 #endif
-    ret = (uint8_t *)hal.util->malloc_type(size, AP_HAL::Util::MEM_FAST);
+    ret = (uint8_t *)hal.util->malloc_type(size, AP_HAL::Util::MEM_FAST); 
     if (ret == nullptr) {
         ret = (uint8_t *)calloc(1, size);
     }
@@ -81,7 +81,8 @@ bool AP_Logger_Crypt::random_bytes(uint8_t *buf, size_t len)
     if (hal.util->get_true_random_vals(buf, len, 100000)) {
         return true;
     }
-    return hal.util->get_random_vals(buf, len);
+
+    //return hal.util->get_random_vals(buf, len); //Fallback to pseude random key generator without this line no log is created when the hardware random number generator is not available. 
 }
 
 /*
@@ -89,46 +90,46 @@ bool AP_Logger_Crypt::random_bytes(uint8_t *buf, size_t len)
  */
 bool AP_Logger_Crypt::start_log(Header &hdr)
 {
-    wipe();
-    memset(&hdr, 0, sizeof(hdr));
+    wipe(); //Erase previous key
+    memset(&hdr, 0, sizeof(hdr)); //Start with empty header
 
     uint8_t eph_sk[32];
     uint8_t shared[32];
     uint8_t kdf_in[96];
 
-    if (!random_bytes(eph_sk, sizeof(eph_sk)) ||
+    if (!random_bytes(eph_sk, sizeof(eph_sk)) || //Temporary private key
         !random_bytes(_nonce, sizeof(_nonce))) {
         crypto_wipe(eph_sk, sizeof(eph_sk));
         return false;
     }
 
-    crypto_x25519_public_key(hdr.eph_pk, eph_sk);
-    crypto_x25519(shared, eph_sk, LOG_ENCRYPTION_PUBKEY);
+    crypto_x25519_public_key(hdr.eph_pk, eph_sk); //Calculating temporary public key that will be in the header
+    crypto_x25519(shared, eph_sk, LOG_ENCRYPTION_PUBKEY); //Calculating shared secret (temporary private key x temporary public key on Curve 25519)
 
     memcpy(&kdf_in[0], shared, 32);
     memcpy(&kdf_in[32], hdr.eph_pk, 32);
     memcpy(&kdf_in[64], LOG_ENCRYPTION_PUBKEY, 32);
-    crypto_blake2b_general(_key, sizeof(_key), nullptr, 0, kdf_in, sizeof(kdf_in));
+    crypto_blake2b_general(_key, sizeof(_key), nullptr, 0, kdf_in, sizeof(kdf_in)); //Hash function to create 32 bytes AES-256 key
 
     crypto_wipe(eph_sk, sizeof(eph_sk));
     crypto_wipe(shared, sizeof(shared));
-    crypto_wipe(kdf_in, sizeof(kdf_in));
+    crypto_wipe(kdf_in, sizeof(kdf_in)); //Overwriting memory, after this only the _key is in the RAM
 
     memcpy(hdr.magic, "APLE", 4);
     hdr.version = HDR_VERSION;
     hdr.alg = ALG_AES256_CTR;
-    memcpy(hdr.nonce, _nonce, sizeof(_nonce));
+    memcpy(hdr.nonce, _nonce, sizeof(_nonce)); //First 64 bytes that will be written in the log file. 
 
     _hw = false;
 #if AP_LOGGER_CRYPT_HW
     if (_hw_started) {
-        const cryerror_t err = cryLoadAESTransientKey(&CRYD1, sizeof(_key), _key);
+        const cryerror_t err = cryLoadAESTransientKey(&CRYD1, sizeof(_key), _key); //Hardware
         _last_err = int(err);
         _hw = (err == CRY_NOERROR);
     }
 #endif
     if (!_hw) {
-        aes_key_expand(_key);
+        aes_key_expand(_key); //Software
     }
 
     _have_key = true;
@@ -138,7 +139,7 @@ bool AP_Logger_Crypt::start_log(Header &hdr)
 /*
   forget the session key
  */
-void AP_Logger_Crypt::wipe()
+void AP_Logger_Crypt::wipe() //Overwriting all keys
 {
     crypto_wipe(_key, sizeof(_key));
     crypto_wipe(_rk, sizeof(_rk));
@@ -146,7 +147,7 @@ void AP_Logger_Crypt::wipe()
 #if AP_LOGGER_CRYPT_HW
     if (_hw_started) {
         // overwrite the key held by the driver
-        cryLoadAESTransientKey(&CRYD1, sizeof(_key), _key);
+        cryLoadAESTransientKey(&CRYD1, sizeof(_key), _key); //Overwriting _key in CRYP replaced by zeros
     }
 #endif
     _have_key = false;
@@ -166,9 +167,10 @@ const uint8_t *AP_Logger_Crypt::encrypt(const uint8_t *in, uint32_t n, uint32_t 
         return nullptr;
     }
 
-    memset(_inbuf, 0, pre);
-    memcpy(_inbuf + pre, in, n);
-    memset(_inbuf + pre + n, 0, len - pre - n);
+    //Neccessary because AES always works in complete blocks of 16 bytes
+    memset(_inbuf, 0, pre); //4 padding bytes
+    memcpy(_inbuf + pre, in, n); //databytes
+    memset(_inbuf + pre + n, 0, len - pre - n); //8 padding bytes
 
     uint8_t iv[16];
     memcpy(iv, _nonce, 12);
@@ -185,7 +187,7 @@ const uint8_t *AP_Logger_Crypt::encrypt(const uint8_t *in, uint32_t n, uint32_t 
     } else {
         ctr_sw(_inbuf, _outbuf, len, iv);
     }
-    return _outbuf + pre;
+    return _outbuf + pre; //all 112 bytes will be encrypted. Function gives a pointer that starts 4 bytes later. This way it doesn't matter how Ardupilot divides it's writes. 
 }
 
 /*
@@ -197,11 +199,11 @@ bool AP_Logger_Crypt::ctr_hw(const uint8_t *in, uint8_t *out, uint32_t len, cons
 #if STM32_CRY_CRYP_SIZE_THRESHOLD != 0
     // DMA is used: make CPU data visible to DMA and drop stale lines
     const uint32_t clen = (len + 31U) & ~31U;
-    cacheBufferFlush(in, clen);
-    cacheBufferInvalidate(out, clen);
+    cacheBufferFlush(in, clen); //Currently not used, for DMA
+    cacheBufferInvalidate(out, clen); //Currently not used, for DMA
 #endif
-    const cryerror_t err = cryEncryptAES_CTR(&CRYD1, 0, len, in, out, iv);
-    _last_err = int(err);
+    const cryerror_t err = cryEncryptAES_CTR(&CRYD1, 0, len, in, out, iv); //Call ChibiOS driver. This will clear the FIFO of the CRYP, will fill the IV in the registers, loading key, CTR-mode. This will fill the FIFO and will poll for the FIFO output
+    _last_err = int(err); //This will store the error code for the LogENC message. 
     const bool ok = (err == CRY_NOERROR);
 #if STM32_CRY_CRYP_SIZE_THRESHOLD != 0
     cacheBufferInvalidate(out, clen);
@@ -219,7 +221,7 @@ bool AP_Logger_Crypt::ctr_hw(const uint8_t *in, uint8_t *out, uint32_t len, cons
 /*
   AES-256-CTR in software
  */
-void AP_Logger_Crypt::ctr_sw(const uint8_t *in, uint8_t *out, uint32_t len, const uint8_t iv[16])
+void AP_Logger_Crypt::ctr_sw(const uint8_t *in, uint8_t *out, uint32_t len, const uint8_t iv[16]) //This is used in the SITL, as the hardware CRYP is not available. 
 {
     uint8_t ctr[16];
     uint8_t ks[16];
